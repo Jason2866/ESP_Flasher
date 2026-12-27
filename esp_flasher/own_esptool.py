@@ -198,6 +198,7 @@ def get_default_connected_device(serial_list, port, connect_attempts, initial_ba
                 chip_class = _chip_to_rom_loader(chip)
                 _esp = chip_class(each_port, initial_baud, trace)
                 _esp.connect(before, connect_attempts)
+                _esp._post_connect()
             break
         except (FatalError, OSError) as err:
             if port is not None:
@@ -398,6 +399,9 @@ class ESPLoader(object):
 
     # Response to ESP_SYNC might indicate that flasher stub is running instead of the ROM bootloader
     sync_stub_detected = False
+
+    # Flash chips larger than 16MB can be fully accessed (32-bit addressing) by the stub
+    FLASH_32BIT_ADDR_SUPPORTED = False
 
     # Device VIDs/PIDs
     ESPRESSIF_VID = 0x303A
@@ -604,7 +608,7 @@ class ESPLoader(object):
             # reply with more sync responses than expected.
             for retry in range(100):
                 p = self.read()
-                if len(p) < 8:
+                if len(p) < 10:  # 8-byte header + at least 2 status bytes
                     continue
                 (resp, op_ret, len_ret, val) = struct.unpack("<BBHI", p[:8])
                 if resp != 1:
@@ -746,6 +750,15 @@ class ESPLoader(object):
         if self.secure_download_mode:
             return False
         return self.get_usb_vid_pid() == (self.ESPRESSIF_VID, self.IMAGE_CHIP_ID)
+
+    def use_usb_otg_block(self):
+        """True if ROM data transfers have to be capped to USB_RAM_BLOCK.
+
+        Applies when USB-OTG is detected, and also when the VID/PID of the port is
+        unavailable, because USB-OTG can't be ruled out then. Other interfaces
+        accept the smaller blocks as well.
+        """
+        return self.uses_usb_otg() or self.get_usb_vid_pid() == (None, None)
 
     def bootloader_reset(self, usb_jtag_serial=False, extra_delay=False):
         """ Issue a reset-to-bootloader, with USB-JTAG-Serial custom reset sequence option
@@ -1391,6 +1404,10 @@ class ESPLoader(object):
         wait_done()
 
         status = self.read_reg(SPI_W0_REG)
+        # Bits of W0 above read_bits are not written by the command and can hold
+        # stale data from an earlier flash read, even though W0 was cleared above.
+        if 0 < read_bits < 32:
+            status &= (1 << read_bits) - 1
         # restore some SPI controller registers
         self.write_reg(SPI_USR_REG, old_spi_usr)
         self.write_reg(SPI_USR2_REG, old_spi_usr2)
@@ -3287,6 +3304,7 @@ class ESP32C61ROM(ESP32C6ROM):
     WATCHDOG_RESET_SUPPORTED = True
     SECURITY_INFO_SUPPORTED = True
     CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = True
     USES_MAGIC_VALUE = False
 
     UART_DATE_REG_ADDR = 0x60000000 + 0x7C
@@ -3645,6 +3663,7 @@ class ESP32S31ROM(ESP32C5ROM):
     WATCHDOG_RESET_SUPPORTED = True
     SECURITY_INFO_SUPPORTED = True
     CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = True
     USES_MAGIC_VALUE = False
 
     IROM_MAP_START = 0x40000000
@@ -3679,6 +3698,10 @@ class ESP32S31ROM(ESP32C5ROM):
     RTC_CNTL_SWD_AUTO_FEED_EN = 1 << 18
     RTC_CNTL_SWD_WPROTECT_REG = DR_REG_LP_WDT_BASE + 0x0020  # LP_WDT_SWD_WPROTECT_REG
     RTC_CNTL_SWD_WKEY = 0x50D83AA1
+
+    DR_REG_LP_SYS_BASE = 0x20700000
+    LP_SYSTEM_REG_SYS_CTRL_REG = DR_REG_LP_SYS_BASE + 0x8
+    LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT_MASK = 0x4  # Is download mode forced over USB?
 
     EFUSE_RD_REG_BASE = EFUSE_BASE + 0x030  # EFUSE_RD_REPEAT_DATA0_REG
 
@@ -3766,22 +3789,53 @@ class ESP32S31ROM(ESP32C5ROM):
         num_word = 3  # EFUSE_RD_MAC_SYS3_REG
         return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 22) & 0x03
 
+    def get_psram_cap(self):
+        low_num_word = 3  # EFUSE_RD_MAC_SYS3_REG
+        low = (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * low_num_word)) >> 31) & 0x01
+        high_num_word = 4  # EFUSE_RD_MAC_SYS4_REG
+        high = (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * high_num_word)) >> 0) & 0x03
+        return (high << 1) | low
+
+    def get_psram_vendor(self):
+        num_word = 4  # EFUSE_RD_MAC_SYS4_REG
+        vendor_id = (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 4) & 0x03
+        return {1: "UniIC", 2: "AP"}.get(vendor_id, "")
+
+    def get_temp(self):
+        num_word = 4  # EFUSE_RD_MAC_SYS4_REG
+        return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 2) & 0x03
+
     def get_chip_description(self):
-        chip_name = {
-            0: "ESP32-S31",
-        }.get(self.get_pkg_version(), "unknown ESP32-S31")
+        chip_name = "ESP32-S31"
+        chip_name += {1: "N"}.get(self.get_temp(), "?")
+        chip_name += {0: "", 1: "RV16", 2: "RV32"}.get(self.get_psram_cap(), "RV?")
+
+        if "?" in chip_name:
+            chip_name = "Unknown " + chip_name
+
         major_rev = self.get_major_chip_version()
         minor_rev = self.get_minor_chip_version()
         return f"{chip_name} (revision v{major_rev}.{minor_rev})"
 
     def get_chip_features(self):
-        return [
+        features = [
             "Wi-Fi 6",
             "BT 5.4 (LE)",
             "IEEE802.15.4",
             "Dual Core + LP Core",
-            "320MHz",
+            "300MHz",
         ]
+
+        cap = self.get_psram_cap()
+        psram_version = {
+            0: "No Embedded PSRAM",
+            1: "Embedded PSRAM 16MB",
+            2: "Embedded PSRAM 32MB",
+        }.get(cap, "Unknown Embedded PSRAM")
+        if cap in (1, 2):
+            psram_version += f" ({self.get_psram_vendor()})"
+
+        return features + [psram_version]
 
     def get_crystal_freq(self):
         # ESP32-S31 XTAL is fixed to 40MHz
@@ -3858,10 +3912,17 @@ class ESP32S31ROM(ESP32C5ROM):
 
     def _post_connect(self):
         super()._post_connect()  # calls C5ROM's disable_watchdogs() via MRO if not stub-detected
-        if self.uses_usb_otg():
+        if self.use_usb_otg_block():
             self.ESP_RAM_BLOCK = self.USB_RAM_BLOCK
 
     def hard_reset(self):
+        try:
+            # Clear force download boot mode, because the USB-Serial/JTAG reset is only
+            # a core reset and would leave the chip stuck in download mode.
+            self.write_reg(self.LP_SYSTEM_REG_SYS_CTRL_REG, 0, self.LP_SYSTEM_REG_FORCE_DOWNLOAD_BOOT_MASK)
+        except Exception:
+            # Skip invalid response and continue reset
+            pass
         (
             self.watchdog_reset()
             if (not self.secure_download_mode and self.uses_usb_otg())
@@ -3872,6 +3933,13 @@ class ESP32S31ROM(ESP32C5ROM):
 class ESP32P4ROM(ESP32ROM):
     CHIP_NAME = "ESP32-P4"
     IMAGE_CHIP_ID = 18
+
+    USB_OTG_SUPPORTED = True
+    USB_SERIAL_JTAG_SUPPORTED = True
+    WATCHDOG_RESET_SUPPORTED = True
+    SECURITY_INFO_SUPPORTED = True
+    CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = True
 
     IROM_MAP_START = 0x40000000
     IROM_MAP_END = 0x4C000000
@@ -3973,6 +4041,7 @@ class ESP32P4ROM(ESP32ROM):
 
     UF2_FAMILY_ID = 0x3D308E94
 
+    EFUSE_MAX_KEY = 5
     KEY_PURPOSES: dict[int, str] = {
         0: "USER/EMPTY",
         1: "ECDSA_KEY",
@@ -4034,7 +4103,7 @@ class ESP32P4ROM(ESP32ROM):
 
     def _post_connect(self):
         # Set USB RAM block if USB-OTG is being used
-        if self.uses_usb_otg():
+        if self.use_usb_otg_block():
             self.ESP_RAM_BLOCK = self.USB_RAM_BLOCK
 
         if not self.secure_download_mode:
@@ -4109,6 +4178,15 @@ class ESP32P4ROM(ESP32ROM):
         ][key_block]
         return (self.read_reg(reg) >> shift) & 0xF
 
+    def uses_key_manager_for_flash_encryption(self):
+        return bool(
+            (
+                self.read_reg(self.EFUSE_FORCE_USE_KEY_MANAGER_KEY_REG)
+                >> self.EFUSE_FORCE_USE_KEY_MANAGER_KEY_SHIFT
+            )
+            & self.FORCE_USE_KEY_MANAGER_VAL_XTS_AES_KEY
+        )
+
     def is_flash_encryption_key_valid(self):
         # Need to see either an AES-128 key or two AES-256 keys
         purposes = [
@@ -4118,9 +4196,12 @@ class ESP32P4ROM(ESP32ROM):
         if any(p == self.PURPOSE_VAL_XTS_AES128_KEY for p in purposes):
             return True
 
-        return any(p == self.PURPOSE_VAL_XTS_AES256_KEY_1 for p in purposes) and any(
+        if any(p == self.PURPOSE_VAL_XTS_AES256_KEY_1 for p in purposes) and any(
             p == self.PURPOSE_VAL_XTS_AES256_KEY_2 for p in purposes
-        )
+        ):
+            return True
+
+        return self.uses_key_manager_for_flash_encryption()
 
     def check_spi_connection(self, spi_connection):
         if not set(spi_connection).issubset(set(range(0, 55))):
@@ -4134,7 +4215,7 @@ class ESP32P4ROM(ESP32ROM):
     def watchdog_reset(self):
         print("Hard resetting with RTC WDT...")
         self.write_reg(self.RTC_CNTL_WDTWPROTECT_REG, self.RTC_CNTL_WDT_WKEY)  # unlock
-        self.write_reg(self.RTC_CNTL_WDTCONFIG1_REG, 5000)  # set WDT timeout
+        self.write_reg(self.RTC_CNTL_WDTCONFIG1_REG, 2000)  # set WDT timeout
         self.write_reg(
             self.RTC_CNTL_WDTCONFIG0_REG, (1 << 31) | (5 << 28) | (1 << 8) | 2
         )  # enable WDT
@@ -4142,6 +4223,13 @@ class ESP32P4ROM(ESP32ROM):
         time.sleep(0.5)  # wait for reset to take effect
 
     def hard_reset(self):
+        try:
+            # Clear force download boot mode, because the USB-Serial/JTAG reset is only
+            # a core reset and would leave the chip stuck in download mode.
+            self.write_reg(self.RTC_CNTL_OPTION1_REG, 0, self.RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK)
+        except Exception:
+            # Skip invalid response and continue reset
+            pass
         if self.uses_usb_otg():
             self.watchdog_reset()
         else:
@@ -4153,14 +4241,15 @@ class ESP32P4ROM(ESP32ROM):
             raise NotSupportedError(self, "Powering on flash in secure download mode")
 
         revision = self.get_chip_revision()
-        # Flash defaults off on ECO6/ECO7 after the 1.8 V → 3.3 V default change
+        # Flash defaults off on ECO6/ECO7/ECO8 after the 1.8 V → 3.3 V default change
         # (protects 1.8 V parts, board voltage must be set in eFuse). Other silicon
         # revisions do not need this sequence.
-        if revision not in [301, 302]:
+        if revision < 301:
             return
 
         # On ECO7, also skip when DOWNLOAD_MODE_XPD_ON is programmed: ROM already
         # asserts flash XPD in download mode, so esptool must not run this path.
+        # On ECO8 asserting flash XPD twice is safe, so there is no need to skip.
         if revision == 302 and (
             self.read_reg(self.EFUSE_RD_REPEAT_DATA1_REG)
             & self.EFUSE_DOWNLOAD_MODE_XPD_ON_MASK
@@ -4316,6 +4405,7 @@ class ESP32H4ROM(ESP32C3ROM):
     WATCHDOG_RESET_SUPPORTED = False
     SECURITY_INFO_SUPPORTED = True
     CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = True
     USES_MAGIC_VALUE = False
 
     IROM_MAP_START = 0x42000000
@@ -4374,13 +4464,12 @@ class ESP32H4ROM(ESP32C3ROM):
 
     FLASH_ENCRYPTED_WRITE_ALIGN = 16
 
-    DR_REG_TIMG_BASE = 0x60090000
-    RTC_CNTL_WDTCONFIG0_REG = DR_REG_TIMG_BASE + 0x48  # TIMG_WDTCONFIG0_REG
-    RTC_CNTL_WDTCONFIG1_REG = DR_REG_TIMG_BASE + 0x4C  # TIMG_WDTCONFIG1_REG
-    RTC_CNTL_WDTWPROTECT_REG = DR_REG_TIMG_BASE + 0x64  # TIMG_WDTWPROTECT_REG
+    DR_REG_LP_WDT_BASE = 0x600B5400
+    RTC_CNTL_WDTCONFIG0_REG = DR_REG_LP_WDT_BASE + 0x0  # LP_WDT_CONFIG0_REG
+    RTC_CNTL_WDTCONFIG1_REG = DR_REG_LP_WDT_BASE + 0x0004  # LP_WDT_CONFIG1_REG
+    RTC_CNTL_WDTWPROTECT_REG = DR_REG_LP_WDT_BASE + 0x001C  # LP_WDT_WPROTECT_REG
     RTC_CNTL_WDT_WKEY = 0x50D83AA1
 
-    DR_REG_LP_WDT_BASE = 0x600B5400
     RTC_CNTL_SWD_CONF_REG = DR_REG_LP_WDT_BASE + 0x0020  # LP_WDT_SWD_CONFIG_REG
     RTC_CNTL_SWD_AUTO_FEED_EN = 1 << 18
     RTC_CNTL_SWD_WPROTECT_REG = DR_REG_LP_WDT_BASE + 0x0024  # LP_WDT_SWD_WPROTECT_REG
@@ -6007,10 +6096,10 @@ class ESP32S31FirmwareImage(ESP32FirmwareImage):
     ROM_LOADER = ESP32S31ROM
 
     def set_mmu_page_size(self, size):
-        if size not in [8192, 16384, 32768, 65536]:
+        if size not in [32768, 65536, 131072, 262144]:
             raise FatalError(
                 "{} bytes is not a valid ESP32-S31 page size, "
-                "select from 64KB, 32KB, 16KB, 8KB.".format(size)
+                "select from 256KB, 128KB, 64KB, 32KB.".format(size)
             )
         self.IROM_ALIGN = size
 
@@ -6041,10 +6130,10 @@ class ESP32P4FirmwareImage(ESP32FirmwareImage):
     ROM_LOADER = ESP32P4ROM
 
     def set_mmu_page_size(self, size):
-        if size not in [8192, 16384, 32768, 65536]:
+        if size != 65536:
             raise FatalError(
                 "{} bytes is not a valid ESP32-P4 page size, "
-                "select from 64KB, 32KB, 16KB, 8KB.".format(size)
+                "only 64KB is supported.".format(size)
             )
         self.IROM_ALIGN = size
 
@@ -6912,7 +7001,7 @@ def elf2image(args):
         image = ESP32C2FirmwareImage()
         if args.secure_pad_v2:
             image.secure_pad = '2'
-    elif args.chip == 'esp32p4':
+    elif args.chip in ('esp32p4', 'esp32p4rev3'):
         image = ESP32P4FirmwareImage()
         if args.secure_pad_v2:
             image.secure_pad = '2'
@@ -7342,7 +7431,7 @@ def main(argv=None, esp=None):
                                   type=arg_auto_int, default=None)
     parser_elf2image.add_argument('--use_segments', help='If set, ELF segments will be used instead of ELF sections to genereate the image.',
                                   action='store_true')
-    parser_elf2image.add_argument('--flash-mmu-page-size', help="Change flash MMU page size.", choices=['64KB', '32KB', '16KB'])
+    parser_elf2image.add_argument('--flash-mmu-page-size', help="Change flash MMU page size.", choices=['256KB', '128KB', '64KB', '32KB', '16KB'])
     parser_elf2image.add_argument(
         "--pad-to-size",
         help="The block size with which the final binary image after padding must be aligned to. Value 0xFF is used for padding, similar to erase_flash",
@@ -7588,10 +7677,10 @@ def main(argv=None, esp=None):
             if args.flash_size != 'keep':  # TODO: should set this even with 'keep'
                 esp.flash_set_parameters(flash_size_bytes(args.flash_size))
                 # Check if stub supports chosen flash size
-                if esp.IS_STUB and args.flash_size in ('32MB', '64MB', '128MB'):
+                if esp.IS_STUB and not esp.FLASH_32BIT_ADDR_SUPPORTED and args.flash_size in ('32MB', '64MB', '128MB'):
                     print("WARNING: Flasher stub doesn't fully support flash size larger than 16MB, in case of failure use --no-stub.")
 
-        if esp.IS_STUB and hasattr(args, "address") and hasattr(args, "size"):
+        if esp.IS_STUB and not esp.FLASH_32BIT_ADDR_SUPPORTED and hasattr(args, "address") and hasattr(args, "size"):
             if args.address + args.size > 0x1000000:
                 print("WARNING: Flasher stub doesn't fully support flash size larger than 16MB, in case of failure use --no-stub.")
 
