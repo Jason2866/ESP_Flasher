@@ -3304,6 +3304,7 @@ class ESP32C61ROM(ESP32C6ROM):
     WATCHDOG_RESET_SUPPORTED = True
     SECURITY_INFO_SUPPORTED = True
     CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = True
     USES_MAGIC_VALUE = False
 
     UART_DATE_REG_ADDR = 0x60000000 + 0x7C
@@ -3362,20 +3363,26 @@ class ESP32C61ROM(ESP32C6ROM):
         0: "USER/EMPTY",
         1: "ECDSA_KEY",
         4: "XTS_AES_128_KEY",
-        5: "HMAC_DOWN_ALL",
-        6: "HMAC_DOWN_JTAG",
-        7: "HMAC_DOWN_DIGITAL_SIGNATURE",
-        8: "HMAC_UP",
         9: "SECURE_BOOT_DIGEST0",
         10: "SECURE_BOOT_DIGEST1",
         11: "SECURE_BOOT_DIGEST2",
-        12: "KM_INIT_KEY",
-        15: "XTS_AES_128_KEY_PSRAM",
     }
 
     def get_pkg_version(self):
         num_word = 2
         return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 26) & 0x07
+
+    def get_flash_cap(self):
+        num_word = 2
+        return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 13) & 0x07
+
+    def get_psram_cap(self):
+        num_word = 2
+        return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 19) & 0x07
+
+    def get_temp(self):
+        num_word = 2
+        return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 24) & 0x03
 
     def get_minor_chip_version(self):
         num_word = 2
@@ -3386,15 +3393,39 @@ class ESP32C61ROM(ESP32C6ROM):
         return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 4) & 0x03
 
     def get_chip_description(self):
-        chip_name = {
-            0: "ESP32-C61",
-        }.get(self.get_pkg_version(), "Unknown ESP32-C61")
+        # ESP32-C61 + temperature + in-package flash + PSRAM + package type;
+        # "?" marks a field whose value is not recognized
+        chip_name = "ESP32-C61"
+        chip_name += {0: "N", 1: "H"}.get(self.get_temp(), "?")
+        chip_name += {0: "", 1: "F4", 2: "F8"}.get(self.get_flash_cap(), "F?")
+        chip_name += {0: "", 1: "R2", 2: "R8"}.get(self.get_psram_cap(), "R?")
+        chip_name += {0: "", 1: "", 2: "", 3: "LA"}.get(self.get_pkg_version(), "?")
+
+        if "?" in chip_name:
+            chip_name = "Unknown " + chip_name
+
         major_rev = self.get_major_chip_version()
         minor_rev = self.get_minor_chip_version()
         return f"{chip_name} (revision v{major_rev}.{minor_rev})"
 
     def get_chip_features(self):
-        return ["Wi-Fi 6", "BT 5 (LE)", "Single Core", "160MHz"]
+        features = ["Wi-Fi 6", "BT 5 (LE)", "Single Core", "160MHz"]
+
+        flash_version = {
+            0: "No Embedded Flash",
+            1: "Embedded Flash 4MB",
+            2: "Embedded Flash 8MB",
+        }.get(self.get_flash_cap(), "Unknown Embedded Flash")
+        features += [flash_version]
+
+        psram_version = {
+            0: "No Embedded PSRAM",
+            1: "Embedded PSRAM 2MB",
+            2: "Embedded PSRAM 8MB",
+        }.get(self.get_psram_cap(), "Unknown Embedded PSRAM")
+        features += [psram_version]
+
+        return features
 
     def read_mac(self, mac_type="BASE_MAC"):
         """Read MAC from EFUSE region"""
@@ -4404,6 +4435,7 @@ class ESP32H4ROM(ESP32C3ROM):
     WATCHDOG_RESET_SUPPORTED = False
     SECURITY_INFO_SUPPORTED = True
     CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = True
     USES_MAGIC_VALUE = False
 
     IROM_MAP_START = 0x42000000
@@ -4462,13 +4494,12 @@ class ESP32H4ROM(ESP32C3ROM):
 
     FLASH_ENCRYPTED_WRITE_ALIGN = 16
 
-    DR_REG_TIMG_BASE = 0x60090000
-    RTC_CNTL_WDTCONFIG0_REG = DR_REG_TIMG_BASE + 0x48  # TIMG_WDTCONFIG0_REG
-    RTC_CNTL_WDTCONFIG1_REG = DR_REG_TIMG_BASE + 0x4C  # TIMG_WDTCONFIG1_REG
-    RTC_CNTL_WDTWPROTECT_REG = DR_REG_TIMG_BASE + 0x64  # TIMG_WDTWPROTECT_REG
+    DR_REG_LP_WDT_BASE = 0x600B5400
+    RTC_CNTL_WDTCONFIG0_REG = DR_REG_LP_WDT_BASE + 0x0  # LP_WDT_CONFIG0_REG
+    RTC_CNTL_WDTCONFIG1_REG = DR_REG_LP_WDT_BASE + 0x0004  # LP_WDT_CONFIG1_REG
+    RTC_CNTL_WDTWPROTECT_REG = DR_REG_LP_WDT_BASE + 0x001C  # LP_WDT_WPROTECT_REG
     RTC_CNTL_WDT_WKEY = 0x50D83AA1
 
-    DR_REG_LP_WDT_BASE = 0x600B5400
     RTC_CNTL_SWD_CONF_REG = DR_REG_LP_WDT_BASE + 0x0020  # LP_WDT_SWD_CONFIG_REG
     RTC_CNTL_SWD_AUTO_FEED_EN = 1 << 18
     RTC_CNTL_SWD_WPROTECT_REG = DR_REG_LP_WDT_BASE + 0x0024  # LP_WDT_SWD_WPROTECT_REG
@@ -5301,6 +5332,8 @@ def LoadFirmwareImage(chip, filename):
             return ESP32C5FirmwareImage(f)
         elif chip == 'esp32c6':
             return ESP32C6FirmwareImage(f)
+        elif chip == 'esp32c61':
+            return ESP32C61FirmwareImage(f)
         elif chip == 'esp32h2':
             return ESP32H2FirmwareImage(f)
         elif chip == 'esp32h4':
@@ -6121,6 +6154,15 @@ class ESP32C6FirmwareImage(ESP32FirmwareImage):
 
 
 ESP32C6ROM.BOOTLOADER_IMAGE = ESP32C6FirmwareImage
+
+
+class ESP32C61FirmwareImage(ESP32C6FirmwareImage):
+    """ESP32C61 Firmware Image almost exactly the same as ESP32C6FirmwareImage"""
+
+    ROM_LOADER = ESP32C61ROM
+
+
+ESP32C61ROM.BOOTLOADER_IMAGE = ESP32C61FirmwareImage
 
 
 class ESP32P4FirmwareImage(ESP32FirmwareImage):
@@ -6982,6 +7024,10 @@ def elf2image(args):
             image.secure_pad = '2'
     elif args.chip == 'esp32c6':
         image = ESP32C6FirmwareImage()
+        if args.secure_pad_v2:
+            image.secure_pad = '2'
+    elif args.chip == 'esp32c61':
+        image = ESP32C61FirmwareImage()
         if args.secure_pad_v2:
             image.secure_pad = '2'
     elif args.chip == 'esp32h2':
