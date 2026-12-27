@@ -148,8 +148,8 @@ def read_chip_info(chip):
         else:
             num_cores = 1
         
-        # Frequency detection: supports 80MHz, 120MHz, 160MHz, 240MHz, 320MHz, 400MHz.
-        frequency = next((x for x in ("400MHz", "320MHz", "240MHz", "160MHz", "120MHz", "80MHz") if x in features), "80MHz")
+        # Frequency detection: supports 80MHz, 120MHz, 160MHz, 240MHz, 300MHz, 320MHz, 400MHz.
+        frequency = next((x for x in ("400MHz", "320MHz", "300MHz", "240MHz", "160MHz", "120MHz", "80MHz") if x in features), "80MHz")
         
         # Bluetooth detection: supports "BT", "BLE", "BT 5", "BT 5 (LE)"
         has_bluetooth = any(bt in str(f) for f in features for bt in ["BLE", "BT"])
@@ -322,7 +322,7 @@ def configure_write_flash_args(
                 revision = major_rev * 100 + minor_rev
                 if revision >= 300:  # Revision 3.0 or higher
                     model = "esp32p4rev3"
-                    safeboot = "tasmota32p4rev3-safeboot.bin"
+                    safeboot = "tasmota32p4r3-safeboot.bin"
                 else:  # Revision below 3.0 (RC1)
                     model = "esp32p4"
                     safeboot = "tasmota32p4-safeboot.bin"
@@ -334,6 +334,7 @@ def configure_write_flash_args(
             model = "esp32s31"
             safeboot = "tasmota32s31-safeboot.bin"
             ofs_bootloader = 0x2000
+            ofs_firmware = 0x110000  # 1MB safeboot partition
         elif "ESP32-S3" in info.model:
             model = "esp32s3"
             safeboot = "tasmota32s3-safeboot.bin"
@@ -417,6 +418,7 @@ def configure_write_flash_args(
 
 
 def detect_chip(port, force_esp8266=False, force_esp32=False, force_esp32s2=False, force_esp32s3=False, force_esp32s31=False, force_esp32c2=False, force_esp32c3=False, force_esp32c5=False, force_esp32c6=False, force_esp32c61=False, force_esp32h2=False, force_esp32h4=False, force_esp32h21=False, force_esp32p4=False):
+    forced = False
     if force_esp8266 or force_esp32 or force_esp32s2 or force_esp32s3 or force_esp32s31 or force_esp32c2 or force_esp32c3 or force_esp32c5 or force_esp32c6 or force_esp32c61 or force_esp32h2 or force_esp32h4 or force_esp32h21 or force_esp32p4:
         if force_esp8266:
             klass = esptool.ESP8266ROM
@@ -447,6 +449,7 @@ def detect_chip(port, force_esp8266=False, force_esp32=False, force_esp32s2=Fals
         elif force_esp32p4:
             klass = esptool.ESP32P4ROM
         chip = klass(port)
+        forced = True
     else:
         try:
             chip = esptool.ESPLoader.detect_chip(port)
@@ -461,6 +464,9 @@ def detect_chip(port, force_esp8266=False, force_esp32=False, force_esp32s2=Fals
         # connect(mode='default_reset', attempts=DEFAULT_CONNECT_ATTEMPTS (7), detecting=False, warnings=True)
         # no_reset is used to stay in bootloader -> fix for S2 CDC flashing
         chip.connect('no_reset',7,False,False)
+        if forced:
+            # Already done by auto-detection. Needed e.g. to power on the flash of ESP32-P4 rev >= 3.1
+            chip._post_connect()
     except esptool.FatalError as err:
         raise Esp_flasherError(f"Error connecting to ESP: {err}") from err
 

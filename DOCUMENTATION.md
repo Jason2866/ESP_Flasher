@@ -69,7 +69,8 @@ The tool wraps [esptool](https://github.com/espressif/esptool) functionality in 
 | ESP32-C6 | `ESP32C6ROM` | 13 |
 | ESP32-C61 | `ESP32C61ROM` | — |
 | ESP32-H2 | `ESP32H2ROM` | 16 |
-| ESP32-P4 | `ESP32P4ROM` | — |
+| ESP32-P4 | `ESP32P4ROM` | 18 |
+| ESP32-S31 | `ESP32S31ROM` | 32 |
 
 ---
 
@@ -196,6 +197,7 @@ esp_flasher --port /dev/ttyUSB0 tasmota.bin
 | `--esp32` | Force ESP32 chip type | Auto-detect |
 | `--esp32s2` | Force ESP32-S2 chip type | Auto-detect |
 | `--esp32s3` | Force ESP32-S3 chip type | Auto-detect |
+| `--esp32s31` | Force ESP32-S31 chip type | Auto-detect |
 | `--esp32c2` | Force ESP32-C2 chip type | Auto-detect |
 | `--esp32c3` | Force ESP32-C3 chip type | Auto-detect |
 | `--esp32c5` | Force ESP32-C5 chip type | Auto-detect |
@@ -262,7 +264,8 @@ ESP_Flasher/
 │   ├── esp32p4/
 │   ├── esp32p4rev3/
 │   ├── esp32s2/
-│   └── esp32s3/
+│   ├── esp32s3/
+│   └── esp32s31/
 ├── partitions/                   # Partition table binaries per chip
 │   ├── boot_app0.bin
 │   ├── partitions.esp32.bin
@@ -274,7 +277,8 @@ ESP_Flasher/
 │   ├── partitions.esp32p4.bin
 │   ├── partitions.esp32p4rev3.bin
 │   ├── partitions.esp32s2.bin
-│   └── partitions.esp32s3.bin
+│   ├── partitions.esp32s3.bin
+│   └── partitions.esp32s31.bin
 ├── examples/                     # Example scripts
 │   ├── colored_output_example.py # ANSI color usage example
 │   └── serial_console_example.py # Serial console with input example
@@ -391,7 +395,7 @@ The following describes the complete flashing workflow for an ESP32-family chip 
    - `0x8000` — Partition table
    - `0xE000` — OTA data
    - `0x10000` — Safeboot firmware
-   - `0xE0000` — User firmware
+   - `0xE0000` — User firmware (ESP32-S31: `0x110000`)
 10. **Erase** — Full flash erase (unless `--no-erase`)
 11. **Write** — All binary segments are written with compressed transfer
 12. **Reset** — Hard reset via RTS pin (or RTC WDT for USB-connected S2/S3 chips)
@@ -489,6 +493,7 @@ For more details, see [ANSI_COLOR_SUPPORT.md](ANSI_COLOR_SUPPORT.md).
 | ESP32-C6 | `0x0000` | Flash freq forced to 80MHz |
 | ESP32-C61 | `0x0000` | Flash freq forced to 80MHz |
 | ESP32-P4 | `0x2000` | Rev ≥ 3.0 uses `esp32p4rev3` model |
+| ESP32-S31 | `0x2000` | 1MB safeboot partition, firmware at `0x110000` |
 
 ### Memory Layout (per Chip)
 
