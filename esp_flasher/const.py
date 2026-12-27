@@ -1,6 +1,6 @@
 import re
 
-__version__ = "4.8.2"
+__version__ = "4.9.0"
 
 # Default window geometry
 DEFAULT_WINDOW_WIDTH = 800
