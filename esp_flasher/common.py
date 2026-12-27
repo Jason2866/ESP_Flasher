@@ -286,14 +286,14 @@ def configure_write_flash_args(
             model = "esp32c5"
             safeboot = "tasmota32c5-safeboot.bin"
             ofs_bootloader = 0x2000
-        elif "ESP32-C6" in info.model:
-            model = "esp32c6"
-            safeboot = "tasmota32c6-safeboot.bin"
-            ofs_bootloader = 0x0
-            flash_freq = "80m"  # For Tasmota we use only fastest
         elif "ESP32-C61" in info.model:
             model = "esp32c61"
             safeboot = "tasmota32c61-safeboot.bin"
+            ofs_bootloader = 0x0
+            flash_freq = "80m"  # For Tasmota we use only fastest
+        elif "ESP32-C6" in info.model:
+            model = "esp32c6"
+            safeboot = "tasmota32c6-safeboot.bin"
             ofs_bootloader = 0x0
             flash_freq = "80m"  # For Tasmota we use only fastest
         elif "ESP32-H21" in info.model:
